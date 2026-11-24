@@ -20,8 +20,9 @@
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 Grade = Optional[str]  # None 表示"未分级"
 
@@ -144,3 +145,71 @@ def find_violation(
                     new_grade=new_grade,
                 )
     return None
+
+
+def _cell_span(cells: Sequence[_Cell], interval: Interval) -> Tuple[int, int]:
+    """规则区间完整覆盖的基本区间下标范围 [lo_idx, hi_idx]。
+
+    规则端点 lo、hi+1 都已加入切分点，故覆盖到的基本区间连续且整体被覆盖。
+    """
+    starts = [c[0] for c in cells]
+    lo_idx = bisect.bisect_left(starts, interval.lo)
+    hi_idx = bisect.bisect_right(starts, interval.hi) - 1
+    return lo_idx, hi_idx
+
+
+def _paint_grid(
+    rules: Sequence[Rule],
+    t_cells: Sequence[_Cell],
+    s_cells: Sequence[_Cell],
+) -> list[list[Grade]]:
+    """按"首条命中"把每个格子染成其恒定判级；未命中的格子为 None（未分级）。
+
+    按规则顺序只染尚未染色的格子，等价于逐格执行首条命中判定，
+    但每条规则只需处理自己的矩形范围。
+    """
+    unset = object()
+    grid: list[list[object]] = [[unset] * len(s_cells) for _ in t_cells]
+    for rule in rules:
+        t0, t1 = _cell_span(t_cells, rule.thickness)
+        s0, s1 = _cell_span(s_cells, rule.strength)
+        for ti in range(t0, t1 + 1):
+            row = grid[ti]
+            for si in range(s0, s1 + 1):
+                if row[si] is unset:
+                    row[si] = rule.grade
+    return [[None if value is unset else value for value in row] for row in grid]  # type: ignore[list-item]
+
+
+def grade_pairs(
+    old_rules: Sequence[Rule],
+    new_rules: Sequence[Rule],
+) -> Dict[Tuple[Grade, Grade], Tuple[int, int]]:
+    """两版判级实际会出现的全部等级对，及每对的一组见证读数。
+
+    沿用符号化平面划分（不逐点枚举读数）：两版所有规则端点投影成切分点，
+    每个基本格子内两版判级各自恒定。返回映射
+    ``{(原版等级, 新版等级): (厚度, 强度)}``，见证点取该等级对首次出现格子的
+    下界点，因此该读数在两版下确实分别判为这两个等级。
+    等级为 None 表示未分级；延伸到 +∞ 的格子也有有限的下界点作见证。
+    """
+    t_points: list[int] = []
+    s_points: list[int] = []
+    for rule in (*old_rules, *new_rules):
+        t_points.append(rule.thickness.lo)
+        t_points.append(rule.thickness.hi + 1)
+        s_points.append(rule.strength.lo)
+        s_points.append(rule.strength.hi + 1)
+
+    t_cells = _elementary_cells(t_points)
+    s_cells = _elementary_cells(s_points)
+    old_grid = _paint_grid(old_rules, t_cells, s_cells)
+    new_grid = _paint_grid(new_rules, t_cells, s_cells)
+
+    pairs: Dict[Tuple[Grade, Grade], Tuple[int, int]] = {}
+    for ti, t_cell in enumerate(t_cells):
+        for si, s_cell in enumerate(s_cells):
+            key = (old_grid[ti][si], new_grid[ti][si])
+            if key not in pairs:
+                pairs[key] = (t_cell[0], s_cell[0])
+    return pairs

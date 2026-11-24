@@ -9,12 +9,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Tuple, Union
 
-from .verify import Interval, Rule, Violation, find_violation
+from .reconcile import FlowItem
+from .verify import Grade, Interval, Rule, Violation, find_violation
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -34,6 +36,22 @@ CREATE TABLE IF NOT EXISTS rules (
     s_max INTEGER NOT NULL,
     grade TEXT NOT NULL,
     PRIMARY KEY (version, ordinal)
+);
+CREATE TABLE IF NOT EXISTS batch_originals (
+    batch TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    table_version INTEGER NOT NULL,
+    counts TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE TABLE IF NOT EXISTS reconciliations (
+    batch TEXT PRIMARY KEY,
+    original_revision INTEGER NOT NULL,
+    original_table_version INTEGER NOT NULL,
+    pending_table_version INTEGER NOT NULL,
+    pending_counts TEXT NOT NULL,
+    flow TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 """
 
@@ -230,3 +248,238 @@ def grade_reading(
         return version, (hit["grade"] if hit else None)
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 批次对账：原汇总（可反复更正，修订号递增）与最近一次成功的对账结果
+# ---------------------------------------------------------------------------
+
+# 件数条目：(等级, 件数)，等级 None 表示未分级
+CountEntry = Tuple[Grade, int]
+
+
+@dataclass(frozen=True)
+class NoSuchVersion:
+    """汇总引用的分级表版号不存在。"""
+
+    version: int
+
+
+@dataclass(frozen=True)
+class RevisionConflict:
+    """保存时原汇总修订号已与客户端所见不一致（核对期间被更正）。"""
+
+    current_revision: int
+
+
+@dataclass(frozen=True)
+class ReconciliationRecord:
+    """某批号最近一次成功保存的对账结果。"""
+
+    original_revision: int
+    original_table_version: int
+    pending_table_version: int
+    pending_counts: List[CountEntry]
+    flow: List[FlowItem]
+
+
+def _counts_to_json(counts: Sequence[CountEntry]) -> str:
+    return json.dumps(
+        [{"grade": grade, "count": count} for grade, count in counts],
+        ensure_ascii=False,
+    )
+
+
+def _counts_from_json(raw: str) -> List[CountEntry]:
+    data = json.loads(raw)
+    return [(entry["grade"], int(entry["count"])) for entry in data]
+
+
+def _flow_to_json(flow: Sequence[FlowItem]) -> str:
+    return json.dumps(
+        [
+            {
+                "old_grade": item.old_grade,
+                "new_grade": item.new_grade,
+                "count": item.count,
+                "reading": {
+                    "thickness": item.reading[0],
+                    "strength": item.reading[1],
+                },
+            }
+            for item in flow
+        ],
+        ensure_ascii=False,
+    )
+
+
+def _flow_from_json(raw: str) -> List[FlowItem]:
+    items: List[FlowItem] = []
+    for entry in json.loads(raw):
+        reading = entry["reading"]
+        items.append(
+            FlowItem(
+                old_grade=entry.get("old_grade", entry.get("from_grade")),
+                new_grade=entry.get("new_grade", entry.get("to_grade")),
+                count=int(entry["count"]),
+                reading=(int(reading["thickness"]), int(reading["strength"])),
+            )
+        )
+    return items
+
+
+def version_exists(conn: sqlite3.Connection, version: int) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM tables WHERE version = ?", (version,)).fetchone()
+        is not None
+    )
+
+
+def upsert_original(
+    db_path: str,
+    batch: str,
+    table_version: int,
+    counts: Sequence[CountEntry],
+) -> Union[int, NoSuchVersion]:
+    """按批号登记或更正原汇总，返回（递增后的）当前修订号。
+
+    首次登记为修订号 1；之后每次更正修订号加 1。引用的分级表版号必须存在。
+    """
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not version_exists(conn, table_version):
+                conn.execute("COMMIT")
+                return NoSuchVersion(table_version)
+            conn.execute(
+                """
+                INSERT INTO batch_originals
+                    (batch, revision, table_version, counts, updated_at)
+                VALUES (?, 1, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(batch) DO UPDATE SET
+                    revision = revision + 1,
+                    table_version = excluded.table_version,
+                    counts = excluded.counts,
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                """,
+                (batch, table_version, _counts_to_json(counts)),
+            )
+            row = conn.execute(
+                "SELECT revision FROM batch_originals WHERE batch = ?", (batch,)
+            ).fetchone()
+            conn.execute("COMMIT")
+            return int(row["revision"])
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+def fetch_original(
+    conn: sqlite3.Connection, batch: str
+) -> Optional[Tuple[int, int, List[CountEntry]]]:
+    """返回 (修订号, 分级表版号, 件数条目)；未登记原汇总时为 None。"""
+    row = conn.execute(
+        "SELECT revision, table_version, counts FROM batch_originals WHERE batch = ?",
+        (batch,),
+    ).fetchone()
+    if row is None:
+        return None
+    return (
+        int(row["revision"]),
+        int(row["table_version"]),
+        _counts_from_json(row["counts"]),
+    )
+
+
+def save_reconciliation(
+    db_path: str,
+    batch: str,
+    seen_revision: int,
+    original_table_version: int,
+    pending_table_version: int,
+    pending_counts: Sequence[CountEntry],
+    flow: Sequence[FlowItem],
+) -> Union[ReconciliationRecord, RevisionConflict, None]:
+    """配平后保存待核汇总与流向（整行替换上次结果）。
+
+    在单个 BEGIN IMMEDIATE 事务内复查原汇总修订号：仍等于所见修订号才
+    一并写入并返回保存的记录；原汇总不存在返回 None；修订号已变返回
+    RevisionConflict。核对本身在事务外进行，期间原汇总可正常更正。
+    """
+    conn = connect(db_path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute(
+                "SELECT revision FROM batch_originals WHERE batch = ?", (batch,)
+            ).fetchone()
+            if row is None:
+                result: Union[ReconciliationRecord, RevisionConflict, None] = None
+            elif int(row["revision"]) != seen_revision:
+                result = RevisionConflict(int(row["revision"]))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO reconciliations (
+                        batch, original_revision, original_table_version,
+                        pending_table_version, pending_counts, flow
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(batch) DO UPDATE SET
+                        original_revision = excluded.original_revision,
+                        original_table_version = excluded.original_table_version,
+                        pending_table_version = excluded.pending_table_version,
+                        pending_counts = excluded.pending_counts,
+                        flow = excluded.flow,
+                        created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                    """,
+                    (
+                        batch,
+                        seen_revision,
+                        original_table_version,
+                        pending_table_version,
+                        _counts_to_json(pending_counts),
+                        _flow_to_json(flow),
+                    ),
+                )
+                result = ReconciliationRecord(
+                    original_revision=seen_revision,
+                    original_table_version=original_table_version,
+                    pending_table_version=pending_table_version,
+                    pending_counts=list(pending_counts),
+                    flow=list(flow),
+                )
+            conn.execute("COMMIT")
+            return result
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+def fetch_reconciliation(
+    conn: sqlite3.Connection, batch: str
+) -> Optional[ReconciliationRecord]:
+    """取该批号最近一次成功的对账结果；从未成功核对保存过则为 None。"""
+    row = conn.execute(
+        """
+        SELECT original_revision, original_table_version,
+               pending_table_version, pending_counts, flow
+        FROM reconciliations WHERE batch = ?
+        """,
+        (batch,),
+    ).fetchone()
+    if row is None:
+        return None
+    return ReconciliationRecord(
+        original_revision=int(row["original_revision"]),
+        original_table_version=int(row["original_table_version"]),
+        pending_table_version=int(row["pending_table_version"]),
+        pending_counts=_counts_from_json(row["pending_counts"]),
+        flow=_flow_from_json(row["flow"]),
+    )
